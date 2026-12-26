@@ -3,7 +3,7 @@ on:
   push:
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -16,3 +16,15 @@ jobs:
           name: tweenline-windows
           path: target/release/tweenline.exe
           if-no-files-found: error
+      - name: Publish the exe on the Releases page
+        if: github.ref == 'refs/heads/tweenline'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Windows 10 or 11. Download tweenline.exe and double-click it. To export video, install FFmpeg: winget install Gyan.FFmpeg (then restart the PC). The app is not code-signed, so Windows may show a warning."
+          if gh release view v0.1.0 >/dev/null 2>&1; then
+            gh release upload v0.1.0 target/release/tweenline.exe --clobber
+          else
+            gh release create v0.1.0 target/release/tweenline.exe --target "$GITHUB_SHA" --title "Tweenline 0.1.0" --notes "$notes"
+          fi
