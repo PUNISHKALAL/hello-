@@ -1,497 +1,876 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-//! Tweenline: a small keyframe video editor. Std only; FFmpeg does the encoding.
-mod store;
+//! Tweenline: a native keyframe video editor.
+mod media;
+mod model;
+mod render;
 
-use std::collections::hash_map::RandomState;
+use ab_glyph::FontVec;
+use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke};
+use model::*;
+use render::Bitmap;
+use rodio::Source;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-const UI: &str = include_str!("../ui/index.html");
-const MAX_BODY: u64 = 2 * 1024 * 1024 * 1024;
+const ACCENT: Color32 = Color32::from_rgb(124, 108, 255);
+const ROW: f32 = 28.0;
+
+struct Entry {
+    dir: PathBuf,
+    project: Project,
+    thumb: Option<egui::TextureHandle>,
+    saved: SystemTime,
+}
 
 struct Export {
-    child: Child,
-    out: PathBuf,
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    done: Receiver<Result<(), String>>,
+    path: PathBuf,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    id: u64,
+    from_x: f32,
+    start: f64,
+    len: f64,
+    resize: bool,
+}
+
+struct Editor {
+    dir: PathBuf,
+    project: Project,
+    selected: Option<u64>,
+    t: f64,
+    playing: Option<(Instant, f64)>,
+    sinks: Vec<rodio::Sink>,
+    zoom: f32,
+    drag: Option<Drag>,
+    undo: Vec<String>,
+    redo: Vec<String>,
+    saved: String,
+    saved_at: Instant,
+    importing: Option<Receiver<Result<Layer, String>>>,
+    export: Option<Export>,
+    preview: Option<egui::TextureHandle>,
+    preview_key: String,
+    frames: HashMap<PathBuf, Arc<Bitmap>>,
 }
 
 struct App {
-    token: String,
-    host: String,
-    dir: PathBuf,
-    export: Mutex<Option<Export>>,
-    last_seen: Mutex<Instant>,
+    root: PathBuf,
+    entries: Vec<Entry>,
+    editor: Option<Editor>,
+    new_name: String,
+    ratio: usize,
+    short_side: u32,
+    fps: u32,
+    creating: bool,
+    delete: Option<PathBuf>,
+    message: Option<String>,
+    font: Option<FontVec>,
+    audio: Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
 }
 
-/// FFmpeg without a console window flashing up on Windows.
-fn ffmpeg() -> Command {
-    #[allow(unused_mut)]
-    let mut c = Command::new("ffmpeg");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    c
+const RATIOS: [(&str, u32, u32); 6] = [("16:9", 16, 9), ("9:16", 9, 16), ("1:1", 1, 1), ("4:5", 4, 5), ("4:3", 4, 3), ("21:9", 21, 9)];
+
+fn projects_root() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("Tweenline").join("native-projects")
 }
 
-#[derive(Debug, PartialEq)]
-struct Clip {
-    id: u64,
-    start: f64,
-    trim: f64,
-    len: f64,
-    vol: f64,
-    speed: f64,
-    fade_in: f64,
-    fade_out: f64,
+fn texture(ctx: &egui::Context, name: &str, b: &Bitmap) -> egui::TextureHandle {
+    ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied([b.w, b.h], &b.rgba), egui::TextureOptions::LINEAR)
 }
 
-/// Format: "id:start:trim:len:volume:speed:fade_in:fade_out,..."
-fn parse_clips(s: &str) -> Result<Vec<Clip>, String> {
-    s.split(',')
-        .filter(|p| !p.is_empty())
-        .map(|p| {
-            let f: Vec<&str> = p.split(':').collect();
-            if f.len() != 8 {
-                return Err(format!("bad audio clip: {p}"));
-            }
-            let num = |v: &str| {
-                v.parse::<f64>()
-                    .ok()
-                    .filter(|n| n.is_finite() && *n >= 0.0)
-                    .ok_or_else(|| format!("bad number: {v}"))
-            };
-            Ok(Clip {
-                id: f[0].parse().map_err(|_| format!("bad id: {}", f[0]))?,
-                start: num(f[1])?,
-                trim: num(f[2])?,
-                len: num(f[3])?,
-                vol: num(f[4])?,
-                speed: Some(num(f[5])?)
-                    .filter(|s| (0.01..=100.0).contains(s))
-                    .ok_or("speed out of range")?,
-                fade_in: num(f[6])?,
-                fade_out: num(f[7])?,
-            })
-        })
-        .collect()
+fn write_project(dir: &Path, json: &str) -> std::io::Result<()> {
+    let temp = dir.join("project.tmp");
+    std::fs::write(&temp, json)?;
+    std::fs::rename(temp, dir.join("project.json"))
 }
 
-fn has_audio(path: &Path) -> bool {
-    ffmpeg()
-        .arg("-hide_banner")
-        .arg("-i")
-        .arg(path)
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stderr).contains("Audio:"))
-        .unwrap_or(false)
+fn read_project(dir: &Path) -> Option<Project> {
+    serde_json::from_slice(&std::fs::read(dir.join("project.json")).ok()?).ok()
 }
 
-/// atempo changes speed without changing pitch; chain it below its 0.5 minimum.
-fn tempo(mut speed: f64) -> String {
-    let mut out = String::new();
-    if (speed - 1.0).abs() < 1e-9 {
-        return out;
-    }
-    while speed < 0.5 {
-        out += "atempo=0.5,";
-        speed /= 0.5;
-    }
-    out + &format!("atempo={speed},")
+fn unique_dir(root: &Path) -> PathBuf {
+    let n = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    root.join(format!("p{n}"))
 }
 
-/// Runs a slow one-off FFmpeg pass over an uploaded video.
-fn process(app: &App, q: &HashMap<&str, &str>) -> Result<Vec<u8>, String> {
-    let id: u64 = q.get("id").and_then(|v| v.parse().ok()).ok_or("bad id")?;
-    let filter = match q.get("op").copied() {
-        Some("smooth") => "minterpolate=fps=120:mi_mode=mci,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        Some("stabilize") => "deshake,scale=trunc(iw/2)*2:trunc(ih/2)*2",
-        _ => return Err("unknown operation".into()),
-    };
-    let out = app.dir.join(format!("processed{id}.mp4"));
-    let log = app.dir.join("ffmpeg.log");
-    let status = ffmpeg()
-        .args(["-y", "-loglevel", "error", "-i"])
-        .arg(app.dir.join(format!("asset{id}")))
-        .args(["-vf", filter, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-c:a", "aac"])
-        .arg(&out)
-        .stderr(log_file(&log)?)
-        .status()
-        .map_err(|e| format!("Could not start FFmpeg ({e})"))?;
-    if !status.success() {
-        return Err(failure(&log));
-    }
-    std::fs::read(out).map_err(|e| e.to_string())
-}
-
-fn log_file(path: &Path) -> Result<std::fs::File, String> {
-    std::fs::File::create(path).map_err(|e| e.to_string())
-}
-
-fn failure(log: &Path) -> String {
-    let text = std::fs::read_to_string(log).unwrap_or_default();
-    let tail: Vec<&str> = text.lines().rev().take(5).collect();
-    format!("FFmpeg failed: {}", tail.into_iter().rev().collect::<Vec<_>>().join("\n"))
-}
-
-/// Reads FFmpeg's blackdetect and freezedetect messages. An end of -1 means "to the end of the file".
-fn parse_dead(log: &str) -> String {
-    let after = |line: &str, key: &str| -> Option<f64> {
-        line.split_once(key)?.1.split_whitespace().next()?.parse().ok()
-    };
-    let mut out = String::new();
-    let mut frozen = None;
-    for line in log.lines() {
-        if let (Some(a), Some(b)) = (after(line, "black_start:"), after(line, "black_end:")) {
-            out += &format!("black {a} {b}\n");
-        }
-        if let Some(a) = after(line, "freeze_start: ") {
-            frozen = Some(a);
-        }
-        if let (Some(b), Some(a)) = (after(line, "freeze_end: "), frozen) {
-            out += &format!("frozen {a} {b}\n");
-            frozen = None;
+fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_folder(&entry.path(), &target)?;
+        } else {
+            std::fs::copy(entry.path(), target)?;
         }
     }
-    if let Some(a) = frozen {
-        out += &format!("frozen {a} -1\n");
-    }
-    out
-}
-
-fn dead_frames(app: &App, q: &HashMap<&str, &str>) -> Result<Vec<u8>, String> {
-    let id: u64 = q.get("id").and_then(|v| v.parse().ok()).ok_or("bad id")?;
-    let min: f64 = q.get("min").and_then(|v| v.parse().ok()).ok_or("bad length")?;
-    let noise: i32 = q.get("noise").and_then(|v| v.parse().ok()).ok_or("bad level")?;
-    if !(min > 0.0 && min <= 60.0) || !(-90..=-20).contains(&noise) {
-        return Err("setting out of range".into());
-    }
-    let log = app.dir.join(format!("scan{id}.log"));
-    let status = ffmpeg()
-        .args(["-hide_banner", "-nostats", "-i"])
-        .arg(app.dir.join(format!("asset{id}")))
-        .args(["-an", "-vf", &format!("blackdetect=d={min}:pix_th=0.10,freezedetect=n={noise}dB:d={min}"), "-f", "null", "-"])
-        .stderr(log_file(&log)?)
-        .status()
-        .map_err(|e| format!("Could not start FFmpeg ({e})"))?;
-    if !status.success() {
-        return Err(failure(&log));
-    }
-    let text = std::fs::read(&log).map_err(|e| e.to_string())?;
-    Ok(parse_dead(&String::from_utf8_lossy(&text)).into_bytes())
-}
-
-fn ffmpeg_args(fps: u32, dur: f64, clips: &[(PathBuf, Clip)], out: &Path, crf: u32, abr: u32) -> Vec<String> {
-    let mut a: Vec<String> = ["-y", "-loglevel", "error", "-f", "image2pipe", "-framerate"]
-        .map(String::from)
-        .to_vec();
-    a.push(fps.to_string());
-    a.extend(["-i".into(), "-".into()]);
-    for (p, _) in clips {
-        a.extend(["-i".into(), p.to_string_lossy().into_owned()]);
-    }
-    if !clips.is_empty() {
-        let mut graph = String::new();
-        for (i, (_, c)) in clips.iter().enumerate() {
-            let ms = (c.start * 1000.0).round() as u64;
-            graph += &format!(
-                "[{}:a]atrim=start={}:duration={},asetpts=PTS-STARTPTS,{}volume={}",
-                i + 1,
-                c.trim,
-                c.len * c.speed,
-                tempo(c.speed),
-                c.vol
-            );
-            if c.fade_in > 0.0 {
-                graph += &format!(",afade=t=in:d={}", c.fade_in);
-            }
-            if c.fade_out > 0.0 {
-                let st = (c.len - c.fade_out).max(0.0);
-                graph += &format!(",afade=t=out:st={st}:d={}", c.fade_out);
-            }
-            graph += &format!(",adelay={ms}:all=1[a{i}];");
-        }
-        for i in 0..clips.len() {
-            graph += &format!("[a{i}]");
-        }
-        graph += &format!("amix=inputs={}:normalize=0,apad[mix]", clips.len());
-        a.extend(["-filter_complex".into(), graph]);
-        a.extend(["-map", "0:v", "-map", "[mix]", "-c:a", "aac", "-b:a"].map(String::from));
-        a.push(format!("{abr}k"));
-    }
-    a.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf"].map(String::from));
-    a.push(crf.to_string());
-    a.extend(["-t".into(), dur.to_string(), out.to_string_lossy().into_owned()]);
-    a
-}
-
-fn parse_query(q: &str) -> HashMap<&str, &str> {
-    q.split('&').filter_map(|p| p.split_once('=')).collect()
-}
-
-fn respond(s: &mut TcpStream, status: &str, ctype: &str, body: &[u8]) -> std::io::Result<()> {
-    write!(
-        s,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        body.len()
-    )?;
-    s.write_all(body)
-}
-
-fn project_file(q: &HashMap<&str, &str>) -> Result<PathBuf, String> {
-    let get = |k| q.get(k).copied().unwrap_or("");
-    store::file(&store::root(), get("id"), get("file"))
-}
-
-fn start_export(app: &App, q: &HashMap<&str, &str>) -> Result<(), String> {
-    let fps: u32 = q.get("fps").and_then(|v| v.parse().ok()).ok_or("bad fps")?;
-    let dur: f64 = q.get("dur").and_then(|v| v.parse().ok()).ok_or("bad duration")?;
-    if !(1..=120).contains(&fps) || !(dur > 0.0 && dur <= 3600.0) {
-        return Err("fps or duration out of range".into());
-    }
-    // quality settings from the app, limited to sensible values
-    let crf: u32 = q.get("crf").and_then(|v| v.parse().ok()).unwrap_or(18).clamp(14, 32);
-    let abr: u32 = q.get("abr").and_then(|v| v.parse().ok()).unwrap_or(192).clamp(96, 320);
-    let mut clips = Vec::new();
-    for c in parse_clips(q.get("audio").copied().unwrap_or(""))? {
-        let p = app.dir.join(format!("asset{}", c.id));
-        if has_audio(&p) {
-            clips.push((p, c));
-        }
-    }
-    let out = app.dir.join("export.mp4");
-    let mut slot = app.export.lock().unwrap();
-    if let Some(mut old) = slot.take() {
-        let _ = old.child.kill();
-        let _ = old.child.wait();
-    }
-    let child = ffmpeg()
-        .args(ffmpeg_args(fps, dur, &clips, &out, crf, abr))
-        .stdin(Stdio::piped())
-        .stderr(log_file(&app.dir.join("ffmpeg.log"))?)
-        .spawn()
-        .map_err(|e| format!("Could not start FFmpeg. Is it installed and on PATH? ({e})"))?;
-    *slot = Some(Export { child, out });
     Ok(())
 }
 
-fn finish_export(app: &App) -> Result<PathBuf, String> {
-    let mut ex = app.export.lock().unwrap().take().ok_or("no export running")?;
-    drop(ex.child.stdin.take());
-    let status = ex.child.wait().map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(ex.out)
-    } else {
-        Err(failure(&app.dir.join("ffmpeg.log")))
+fn preview_bitmap(e: &mut Editor, font: Option<&FontVec>, scale: f64) -> Bitmap {
+    let (dir, frames) = (&e.dir, &mut e.frames);
+    if frames.len() > 120 {
+        frames.clear();
     }
+    render::render(&e.project, e.t, scale, font, &mut |l, source_time| {
+        let path = if l.kind == Kind::Video { media::preview_frame(dir, l, source_time) } else { dir.join(&l.media) };
+        if let Some(b) = frames.get(&path) {
+            return Some(b.clone());
+        }
+        let b = Arc::new(media::load_bitmap(&path)?);
+        frames.insert(path, b.clone());
+        Some(b)
+    })
 }
 
-fn handle(app: &App, stream: TcpStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    let mut r = BufReader::new(stream.try_clone()?);
-    let mut w = stream;
-
-    let mut line = String::new();
-    (&mut r).take(16384).read_line(&mut line)?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("").to_string();
-    let target = parts.next().unwrap_or("").to_string();
-
-    let (mut len, mut host, mut token) = (0u64, String::new(), String::new());
-    for _ in 0..100 {
-        let mut h = String::new();
-        (&mut r).take(16384).read_line(&mut h)?;
-        if h.trim().is_empty() {
-            break;
+impl Editor {
+    fn open(dir: PathBuf, project: Project) -> Editor {
+        let json = serde_json::to_string(&project).unwrap_or_default();
+        Editor {
+            dir,
+            project,
+            selected: None,
+            t: 0.0,
+            playing: None,
+            sinks: Vec::new(),
+            zoom: 80.0,
+            drag: None,
+            undo: vec![json.clone()],
+            redo: Vec::new(),
+            saved: json,
+            saved_at: Instant::now(),
+            importing: None,
+            export: None,
+            preview: None,
+            preview_key: String::new(),
+            frames: HashMap::new(),
         }
-        if let Some((k, v)) = h.split_once(':') {
-            match k.to_ascii_lowercase().as_str() {
-                "content-length" => len = v.trim().parse().unwrap_or(0),
-                "host" => host = v.trim().to_string(),
-                "x-token" => token = v.trim().to_string(),
-                _ => {}
+    }
+
+    fn save(&mut self, font: Option<&FontVec>) -> Result<(), String> {
+        let json = serde_json::to_string(&self.project).map_err(|e| e.to_string())?;
+        self.saved_at = Instant::now();
+        if json == self.saved {
+            return Ok(());
+        }
+        write_project(&self.dir, &json).map_err(|e| format!("Could not save: {e}"))?;
+        let thumb = preview_bitmap(self, font, 320.0 / self.project.width.max(self.project.height) as f64);
+        let _ = image::save_buffer(self.dir.join("thumb.png"), &thumb.rgba, thumb.w as u32, thumb.h as u32, image::ExtendedColorType::Rgba8);
+        self.saved = json;
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        self.playing = None;
+        self.sinks.clear();
+    }
+
+    fn play(&mut self, audio: Option<&rodio::OutputStreamHandle>) {
+        if self.t >= self.project.duration() - 0.01 {
+            self.t = 0.0;
+        }
+        self.sinks.clear();
+        if let Some(handle) = audio {
+            for l in self.project.layers.iter().filter(|l| l.has_audio && l.volume > 0.0 && l.start + l.len > self.t) {
+                let Ok(file) = std::fs::File::open(media::audio_path(&self.dir, &l.media)) else { continue };
+                let Ok(decoder) = rodio::Decoder::new(std::io::BufReader::new(file)) else { continue };
+                let Ok(sink) = rodio::Sink::try_new(handle) else { continue };
+                let inside = (self.t - l.start).max(0.0);
+                let wait = (l.start - self.t).max(0.0);
+                sink.append(
+                    decoder
+                        .skip_duration(Duration::from_secs_f64(l.trim + inside))
+                        .take_duration(Duration::from_secs_f64(l.len - inside))
+                        .amplify(l.volume as f32)
+                        .delay(Duration::from_secs_f64(wait)),
+                );
+                self.sinks.push(sink);
+            }
+        }
+        self.playing = Some((Instant::now(), self.t));
+    }
+
+    fn step_history(&mut self, back: bool) {
+        let current = serde_json::to_string(&self.project).unwrap_or_default();
+        let target = if back {
+            if self.undo.last() == Some(&current) {
+                if self.undo.len() < 2 {
+                    return;
+                }
+                if let Some(c) = self.undo.pop() {
+                    self.redo.push(c);
+                }
+            }
+            self.undo.last().cloned()
+        } else {
+            let next = self.redo.pop();
+            if let Some(n) = &next {
+                self.undo.push(n.clone());
+            }
+            next
+        };
+        if let Some(p) = target.and_then(|s| serde_json::from_str::<Project>(&s).ok()) {
+            let next_id = self.project.next_id;
+            self.project = p;
+            self.project.next_id = self.project.next_id.max(next_id);
+        }
+    }
+
+    fn record_history(&mut self) {
+        let json = serde_json::to_string(&self.project).unwrap_or_default();
+        if self.undo.last() != Some(&json) {
+            self.undo.push(json);
+            self.redo.clear();
+            if self.undo.len() > 100 {
+                self.undo.remove(0);
             }
         }
     }
-    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-    let q = parse_query(query);
 
-    // Block other websites from driving the local server.
-    if host != app.host {
-        return respond(&mut w, "403 Forbidden", "text/plain", b"bad host");
-    }
-    if method == "GET" && path == "/" {
-        return respond(&mut w, "200 OK", "text/html; charset=utf-8", UI.as_bytes());
-    }
-    if token != app.token {
-        return respond(&mut w, "403 Forbidden", "text/plain", b"bad token");
-    }
-    *app.last_seen.lock().unwrap() = Instant::now();
-    if len > MAX_BODY {
-        return respond(&mut w, "413 Payload Too Large", "text/plain", b"file too large");
-    }
-    let mut body = (&mut r).take(len);
-
-    let result: Result<Vec<u8>, String> = match (method.as_str(), path) {
-        ("POST", "/asset") => (|| {
-            let id: u64 = q.get("id").and_then(|v| v.parse().ok()).ok_or("bad id")?;
-            let mut f = std::fs::File::create(app.dir.join(format!("asset{id}")))
-                .map_err(|e| e.to_string())?;
-            std::io::copy(&mut body, &mut f).map_err(|e| e.to_string())?;
-            Ok(Vec::new())
-        })(),
-        ("POST", "/projects/list") => Ok(store::list(&store::root()).into_bytes()),
-        ("POST", "/projects/write") => project_file(&q).and_then(|p| store::write(&p, &mut body, len)).map(|_| Vec::new()),
-        ("POST", "/projects/read") => project_file(&q).and_then(|p| std::fs::read(p).map_err(|e| e.to_string())),
-        ("POST", "/projects/delete") => store::delete(&store::root(), q.get("id").copied().unwrap_or("")).map(|_| Vec::new()),
-        ("POST", "/projects/copy") => {
-            let get = |k| q.get(k).copied().unwrap_or("");
-            store::duplicate(&store::root(), get("id"), get("to")).map(|_| Vec::new())
+    fn add(&mut self, kind: Kind) {
+        let id = self.project.new_id();
+        let name = if kind == Kind::Text { "Title" } else { "Shape" };
+        let mut l = Layer::new(id, name, kind, self.t);
+        if kind == Kind::Shape {
+            l.color = [79, 209, 165];
         }
-        ("POST", "/ping") => Ok(Vec::new()),
-        ("POST", "/deadframes") => dead_frames(app, &q),
-        ("POST", "/process") => process(app, &q),
-        ("POST", "/export/start") => start_export(app, &q).map(|_| Vec::new()),
-        ("POST", "/export/frame") => (|| {
-            let mut slot = app.export.lock().unwrap();
-            let pipe = slot
-                .as_mut()
-                .and_then(|e| e.child.stdin.as_mut())
-                .ok_or("no export running")?;
-            std::io::copy(&mut body, pipe).map_err(|e| format!("FFmpeg stopped: {e}"))?;
-            Ok(Vec::new())
-        })(),
-        ("POST", "/export/finish") => {
-            finish_export(app).and_then(|p| std::fs::read(p).map_err(|e| e.to_string()))
-        }
-        _ => return respond(&mut w, "404 Not Found", "text/plain", b"not found"),
-    };
-    match result {
-        Ok(data) => respond(&mut w, "200 OK", "application/octet-stream", &data),
-        Err(e) => respond(&mut w, "400 Bad Request", "text/plain; charset=utf-8", e.as_bytes()),
+        self.project.layers.push(l);
+        self.selected = Some(id);
     }
-}
 
-fn random_token() -> String {
-    (0..2)
-        .map(|_| format!("{:016x}", RandomState::new().build_hasher().finish()))
-        .collect()
-}
-
-/// Edge ships with Windows; its app mode gives a plain window with no tabs or address bar.
-fn find_app_browser() -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
-    let apps = [r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"];
-    apps.iter()
-        .flat_map(|app| roots.iter().filter_map(move |r| Some(PathBuf::from(std::env::var_os(r)?).join(app))))
-        .find(|p| p.is_file())
-}
-
-/// Opens the editor. Returns the window process when it runs as its own app window.
-fn open_window(url: &str) -> Option<Child> {
-    if let Some(exe) = find_app_browser() {
-        let profile = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(r"Tweenline\profile");
-        let child = Command::new(exe)
-            .arg(format!("--app={url}"))
-            .arg(format!("--user-data-dir={}", profile.display()))
-            .args(["--no-first-run", "--no-default-browser-check", "--window-size=1366,850"])
-            .spawn();
-        if let Ok(c) = child {
-            return Some(c);
+    fn delete_selected(&mut self) {
+        if let Some(id) = self.selected.take() {
+            self.project.layers.retain(|l| l.id != id);
         }
     }
-    let mut cmd = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    } else {
-        let mut c = Command::new(if cfg!(target_os = "macos") { "open" } else { "xdg-open" });
-        c.arg(url);
-        c
-    };
-    let _ = cmd.spawn();
-    None
-}
 
-/// Exit once the window has closed and the page has stopped checking in.
-/// The wait covers timers that browsers slow to once a minute in hidden windows.
-fn quit_when_closed(app: Arc<App>, window: Option<Child>) {
-    std::thread::spawn(move || {
-        if let Some(mut w) = window {
-            let _ = w.wait();
-        }
-        loop {
-            std::thread::sleep(Duration::from_secs(5));
-            let idle = app.last_seen.lock().unwrap().elapsed();
-            if idle > Duration::from_secs(150) {
-                let _ = std::fs::remove_dir_all(&app.dir);
-                std::process::exit(0);
-            }
-        }
-    });
-}
-
-fn main() -> std::io::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    let host = listener.local_addr()?.to_string();
-    let token = random_token();
-    let dir = std::env::temp_dir().join(format!("tweenline-{}", &token[..8]));
-    std::fs::create_dir_all(&dir)?;
-    let url = format!("http://{host}/#{token}");
-    println!("Editor: {url}");
-    let headless = std::env::var_os("TWEENLINE_NO_BROWSER").is_some();
-    let window = if headless { None } else { open_window(&url) };
-    let app = Arc::new(App { token, host, dir, export: Mutex::new(None), last_seen: Mutex::new(Instant::now()) });
-    if !headless {
-        quit_when_closed(app.clone(), window);
-    }
-    for stream in listener.incoming().flatten() {
-        let app = app.clone();
+    fn import_dialog(&mut self) {
+        let types = ["mp4", "mov", "mkv", "webm", "avi", "m4v", "png", "jpg", "jpeg", "webp", "bmp", "mp3", "wav", "m4a", "aac", "ogg", "flac"];
+        let Some(files) = rfd::FileDialog::new().add_filter("Video, image or audio", &types).pick_files() else { return };
+        let jobs: Vec<(PathBuf, u64)> = files.into_iter().map(|f| (f, self.project.new_id())).collect();
+        let (send, receive) = channel();
+        let (dir, start, fps) = (self.dir.clone(), self.t, self.project.fps);
         std::thread::spawn(move || {
-            if let Err(e) = handle(&app, stream) {
-                eprintln!("request failed: {e}");
+            for (file, id) in jobs {
+                if send.send(media::import(&file, &dir, id, start, fps)).is_err() {
+                    break;
+                }
+            }
+        });
+        self.importing = Some(receive);
+    }
+
+    fn export_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("MP4 video", &["mp4"]).set_file_name(format!("{}.mp4", self.project.name)).save_file() else { return };
+        let progress = Arc::new(AtomicU32::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (send, done) = channel();
+        let (p, dir, out, pr, ca) = (self.project.clone(), self.dir.clone(), path.clone(), progress.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let _ = send.send(media::export(&p, &dir, &out, &pr, &ca));
+        });
+        self.export = Some(Export { progress, cancel, done, path });
+    }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> App {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = Color32::from_rgb(19, 22, 30);
+        visuals.selection.bg_fill = ACCENT;
+        cc.egui_ctx.set_visuals(visuals);
+        let root = projects_root();
+        let _ = std::fs::create_dir_all(&root);
+        let mut app = App {
+            root,
+            entries: Vec::new(),
+            editor: None,
+            new_name: String::new(),
+            ratio: 0,
+            short_side: 1080,
+            fps: 30,
+            creating: false,
+            delete: None,
+            message: None,
+            font: render::load_font(),
+            audio: rodio::OutputStream::try_default().ok(),
+        };
+        app.reload(&cc.egui_ctx);
+        if !media::ffmpeg_found() {
+            app.message = Some("FFmpeg is not installed, so video and audio cannot be imported or exported.\nIn Command Prompt run:  winget install Gyan.FFmpeg\nthen restart the PC.".into());
+        }
+        app
+    }
+
+    fn reload(&mut self, ctx: &egui::Context) {
+        self.entries = std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let dir = e.path();
+                let project = read_project(&dir)?;
+                let saved = dir.join("project.json").metadata().and_then(|m| m.modified()).ok()?;
+                let thumb = media::load_bitmap(&dir.join("thumb.png")).map(|b| texture(ctx, "thumb", &b));
+                Some(Entry { dir, project, thumb, saved })
+            })
+            .collect();
+        self.entries.sort_by(|a, b| b.saved.cmp(&a.saved));
+    }
+
+    fn create(&mut self) {
+        let (_, a, b) = RATIOS[self.ratio];
+        let even = |n: u32| n / 2 * 2;
+        let long = even(self.short_side * a.max(b) / a.min(b));
+        let (width, height) = if a >= b { (long, self.short_side) } else { (self.short_side, long) };
+        let name = if self.new_name.trim().is_empty() { "Project".to_string() } else { self.new_name.trim().to_string() };
+        let project = Project { name, width, height, fps: self.fps, next_id: 0, layers: Vec::new() };
+        let dir = unique_dir(&self.root);
+        let result = std::fs::create_dir_all(&dir)
+            .and_then(|_| write_project(&dir, &serde_json::to_string(&project)?));
+        match result {
+            Ok(()) => self.editor = Some(Editor::open(dir, project)),
+            Err(e) => self.message = Some(format!("Could not create the project: {e}")),
+        }
+        self.creating = false;
+    }
+
+    fn home(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("side").exact_width(220.0).resizable(false).show(ctx, |ui| {
+            ui.add_space(16.0);
+            ui.colored_label(ACCENT, egui::RichText::new("T W E E N L I N E").monospace().strong());
+            ui.add_space(20.0);
+            if ui.add_sized([200.0, 36.0], egui::Button::new(egui::RichText::new("+ New project").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                self.new_name = format!("Project {}", self.entries.len() + 1);
+                self.creating = true;
+            }
+        });
+        let mut reload = false;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(10.0);
+            ui.heading("Your projects");
+            ui.add_space(10.0);
+            if self.entries.is_empty() {
+                ui.label("No projects yet. Press New project to start one.");
+            }
+            let mut open = None;
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, entry) in self.entries.iter_mut().enumerate() {
+                        ui.group(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_width(240.0);
+                                let (rect, response) = ui.allocate_exact_size(vec2(240.0, 135.0), Sense::click());
+                                ui.painter().rect_filled(rect, 6.0, Color32::BLACK);
+                                if let Some(t) = &entry.thumb {
+                                    let size = t.size_vec2();
+                                    let fit = size * (rect.width() / size.x).min(rect.height() / size.y);
+                                    ui.painter().image(t.id(), Rect::from_center_size(rect.center(), fit), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                                }
+                                if response.clicked() {
+                                    open = Some(i);
+                                }
+                                ui.strong(&entry.project.name);
+                                ui.weak(format!("{} x {}  |  {} FPS", entry.project.width, entry.project.height, entry.project.fps));
+                                ui.horizontal(|ui| {
+                                    if ui.button("Open").clicked() {
+                                        open = Some(i);
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        let to = unique_dir(&self.root);
+                                        let mut copy = entry.project.clone();
+                                        copy.name += " copy";
+                                        let result = copy_folder(&entry.dir, &to).and_then(|_| write_project(&to, &serde_json::to_string(&copy)?));
+                                        if let Err(e) = result {
+                                            self.message = Some(format!("Could not duplicate: {e}"));
+                                        }
+                                        reload = true;
+                                    }
+                                    if ui.button("Delete").clicked() {
+                                        self.delete = Some(entry.dir.clone());
+                                    }
+                                });
+                            });
+                        });
+                    }
+                });
+            });
+            if let Some(entry) = open.and_then(|i| self.entries.get(i)) {
+                self.editor = Some(Editor::open(entry.dir.clone(), entry.project.clone()));
+            }
+        });
+        if self.creating {
+            egui::Window::new("New project").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut self.new_name);
+                ui.label("Aspect ratio");
+                ui.horizontal(|ui| {
+                    for (i, (name, _, _)) in RATIOS.iter().enumerate() {
+                        ui.selectable_value(&mut self.ratio, i, *name);
+                    }
+                });
+                ui.label("Resolution");
+                ui.horizontal(|ui| {
+                    for (side, name) in [(720, "720p"), (1080, "1080p"), (2160, "4K")] {
+                        ui.selectable_value(&mut self.short_side, side, name);
+                    }
+                });
+                ui.label("Frame rate");
+                ui.horizontal(|ui| {
+                    for fps in [24, 30, 60] {
+                        ui.selectable_value(&mut self.fps, fps, format!("{fps} FPS"));
+                    }
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.creating = false;
+                    }
+                    if ui.button("Create project").clicked() {
+                        self.create();
+                    }
+                });
+            });
+        }
+        if let Some(dir) = self.delete.clone() {
+            egui::Window::new("Delete project?").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label("The project and its saved media will be removed. This cannot be undone.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        self.delete = None;
+                    }
+                    if ui.button("Delete").clicked() {
+                        if let Err(e) = std::fs::remove_dir_all(&dir) {
+                            self.message = Some(format!("Could not delete: {e}"));
+                        }
+                        self.delete = None;
+                        reload = true;
+                    }
+                });
+            });
+        }
+        if reload {
+            self.reload(ctx);
+        }
+    }
+
+    /// Returns false when the user goes back to Home.
+    fn edit(&mut self, ctx: &egui::Context, e: &mut Editor) -> bool {
+        let font = self.font.as_ref();
+        let handle = self.audio.as_ref().map(|a| &a.1);
+        let mut stay = true;
+
+        if let Some(receive) = &e.importing {
+            loop {
+                match receive.try_recv() {
+                    Ok(Ok(layer)) => {
+                        e.selected = Some(layer.id);
+                        e.project.layers.push(layer);
+                    }
+                    Ok(Err(message)) => self.message = Some(message),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        e.importing = None;
+                        break;
+                    }
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some((started, from)) = e.playing {
+            e.t = from + started.elapsed().as_secs_f64();
+            if e.t >= e.project.duration() {
+                e.t = e.project.duration();
+                e.stop();
+            }
+            ctx.request_repaint();
+        }
+
+        let busy = e.importing.is_some() || e.export.is_some();
+        if !busy && !ctx.wants_keyboard_input() {
+            let (space, delete, left, right, undo, redo) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::Delete),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.modifiers.command && i.key_pressed(egui::Key::Z),
+                    i.modifiers.command && i.key_pressed(egui::Key::Y),
+                )
+            });
+            if space {
+                if e.playing.is_some() { e.stop() } else { e.play(handle) }
+            }
+            if delete {
+                e.delete_selected();
+            }
+            let frame = 1.0 / e.project.fps as f64;
+            if left || right {
+                e.stop();
+                e.t = (e.t + if left { -frame } else { frame }).max(0.0);
+            }
+            if undo || redo {
+                e.stop();
+                e.step_history(undo);
+            }
+        }
+
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if ui.button("Home").clicked() {
+                        e.stop();
+                        match e.save(font) {
+                            Ok(()) => stay = false,
+                            Err(m) => self.message = Some(m),
+                        }
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut e.project.name).desired_width(160.0));
+                    ui.separator();
+                    if ui.button("+ Media").clicked() {
+                        e.stop();
+                        e.import_dialog();
+                    }
+                    if ui.button("+ Text").clicked() {
+                        e.add(Kind::Text);
+                    }
+                    if ui.button("+ Shape").clicked() {
+                        e.add(Kind::Shape);
+                    }
+                    if ui.button("Split").clicked() {
+                        if let Some(id) = e.selected {
+                            e.selected = e.project.split(id, e.t).or(e.selected);
+                        }
+                    }
+                    if ui.button("Delete").clicked() {
+                        e.delete_selected();
+                    }
+                    ui.separator();
+                    if ui.button("Undo").clicked() {
+                        e.step_history(true);
+                    }
+                    if ui.button("Redo").clicked() {
+                        e.step_history(false);
+                    }
+                    if ui.add(egui::Button::new(egui::RichText::new("Export MP4").color(Color32::WHITE)).fill(ACCENT)).clicked() {
+                        e.stop();
+                        e.export_dialog();
+                    }
+                });
+                if e.importing.is_some() {
+                    ui.spinner();
+                    ui.label("Importing… long videos take a while");
+                }
+            });
+            ui.add_space(4.0);
+        });
+        egui::SidePanel::right("props").default_width(290.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| properties(ui, e));
+        });
+        egui::TopBottomPanel::bottom("timeline").resizable(true).default_height(250.0).min_height(120.0).show(ctx, |ui| {
+            timeline(ui, e, handle);
+        });
+        egui::CentralPanel::default().show(ctx, |ui| preview(ui, e, font));
+
+        if let Some(x) = &e.export {
+            let result = x.done.try_recv();
+            egui::Window::new("Exporting").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.add(egui::ProgressBar::new(x.progress.load(Ordering::Relaxed) as f32 / 1000.0).show_percentage());
+                if ui.button("Cancel").clicked() {
+                    x.cancel.store(true, Ordering::Relaxed);
+                }
+            });
+            match result {
+                Ok(done) => {
+                    self.message = Some(match done {
+                        Ok(()) => format!("Saved {}", x.path.display()),
+                        Err(m) => m,
+                    });
+                    e.export = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.message = Some("Export stopped unexpectedly.".into());
+                    e.export = None;
+                }
+            }
+        }
+
+        // one undo step per finished action, not per mouse movement
+        if !ctx.input(|i| i.pointer.any_down()) && !ctx.wants_keyboard_input() {
+            e.record_history();
+        }
+        if e.saved_at.elapsed() > Duration::from_secs(3) {
+            if let Err(m) = e.save(font) {
+                self.message = Some(m);
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        stay
+    }
+}
+
+fn properties(ui: &mut egui::Ui, e: &mut Editor) {
+    let t = e.t;
+    let Some(l) = e.project.layers.iter_mut().find(|l| Some(l.id) == e.selected) else {
+        ui.label("Add media, text or a shape, then select it.");
+        return;
+    };
+    let number = |ui: &mut egui::Ui, label: &str, v: &mut f64, speed: f64, range: std::ops::RangeInclusive<f64>| {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            ui.add(egui::DragValue::new(v).speed(speed).range(range));
+        });
+    };
+    ui.text_edit_singleline(&mut l.name);
+    number(ui, "Start (s)", &mut l.start, 0.05, 0.0..=36000.0);
+    let timed = matches!(l.kind, Kind::Video | Kind::Audio);
+    let longest = if timed { (l.source_len - l.trim).max(0.1) } else { 36000.0 };
+    number(ui, "Length (s)", &mut l.len, 0.05, 0.1..=longest);
+    if timed {
+        let most = (l.source_len - 0.1).max(0.0);
+        number(ui, "Trim in (s)", &mut l.trim, 0.05, 0.0..=most);
+        l.len = l.len.min((l.source_len - l.trim).max(0.1));
+    }
+    if l.has_audio {
+        number(ui, "Volume", &mut l.volume, 0.01, 0.0..=2.0);
+    }
+    if l.kind == Kind::Text {
+        ui.text_edit_multiline(&mut l.text);
+        ui.add(egui::Slider::new(&mut l.font_size, 10.0..=400.0).text("Size"));
+    }
+    if matches!(l.kind, Kind::Text | Kind::Shape) {
+        ui.horizontal(|ui| {
+            ui.label("Colour");
+            ui.color_edit_button_srgb(&mut l.color);
+        });
+    }
+    if l.kind == Kind::Shape {
+        ui.checkbox(&mut l.ellipse, "Ellipse");
+    }
+    if l.kind == Kind::Audio {
+        return;
+    }
+    ui.separator();
+    let inside = l.active(t);
+    let local = t - l.start;
+    for (i, name) in PROP_NAMES.iter().enumerate() {
+        let prop = &mut l.props[i];
+        ui.horizontal(|ui| {
+            ui.label(*name);
+            let mut v = prop.value(local);
+            let editable = inside || prop.keys.is_empty();
+            if ui.add_enabled(editable, egui::DragValue::new(&mut v).speed(1.0)).changed() {
+                prop.set(local, v);
+            }
+            let keyed = prop.key_at(local).is_some();
+            if ui.add_enabled(inside, egui::Button::new("Key").selected(keyed)).on_hover_text("Add or remove a keyframe here").clicked() {
+                prop.toggle(local);
+            }
+            if let Some(k) = prop.key_at(local) {
+                let ease = &mut prop.keys[k].ease;
+                egui::ComboBox::from_id_salt(i).selected_text(ease.name()).show_ui(ui, |ui| {
+                    for option in Ease::ALL {
+                        ui.selectable_value(ease, option, option.name());
+                    }
+                });
             }
         });
     }
-    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn preview(ui: &mut egui::Ui, e: &mut Editor, font: Option<&FontVec>) {
+    let (w, h) = (e.project.width as f32, e.project.height as f32);
+    let space = ui.available_size();
+    let fit = (space.x / w).min(space.y / h).max(0.01);
+    let (area, response) = ui.allocate_exact_size(space, Sense::drag());
+    let rect = Rect::from_center_size(area.center(), vec2(w * fit, h * fit));
+    // render no larger than 960 pixels across to stay responsive
+    let scale = (960.0 / w.max(h) as f64).min((fit * ui.ctx().pixels_per_point()) as f64);
+    let key = format!("{}|{:.3}|{:.3}", serde_json::to_string(&e.project).unwrap_or_default(), e.t, scale);
+    if key != e.preview_key || e.preview.is_none() {
+        let b = preview_bitmap(e, font, scale);
+        e.preview = Some(texture(ui.ctx(), "preview", &b));
+        e.preview_key = key;
+    }
+    if let Some(t) = &e.preview {
+        ui.painter().image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+    }
+    if response.dragged() {
+        let delta = response.drag_delta() / fit;
+        let time = e.t;
+        if let Some(l) = e.project.layers.iter_mut().find(|l| Some(l.id) == e.selected && l.kind != Kind::Audio && l.active(time)) {
+            let local = time - l.start;
+            for (prop, d) in [(X, delta.x), (Y, delta.y)] {
+                let v = l.props[prop].value(local) + d as f64;
+                l.props[prop].set(local, v);
+            }
+        }
+    }
+}
 
-    #[test]
-    fn clips_parse_and_reject_bad_input() {
-        let c = parse_clips("3:1.5:0:2:0.8:1:0:0").unwrap();
-        assert_eq!(c, vec![Clip { id: 3, start: 1.5, trim: 0.0, len: 2.0, vol: 0.8, speed: 1.0, fade_in: 0.0, fade_out: 0.0 }]);
-        assert!(parse_clips("").unwrap().is_empty());
-        assert!(parse_clips("../x:0:0:1:1:1:0:0").is_err());
-        assert!(parse_clips("1:0:0:NaN:1:1:0:0").is_err());
+fn layer_colour(kind: Kind) -> Color32 {
+    match kind {
+        Kind::Video => Color32::from_rgb(52, 92, 170),
+        Kind::Image => Color32::from_rgb(40, 130, 100),
+        Kind::Audio => Color32::from_rgb(160, 110, 40),
+        Kind::Text => Color32::from_rgb(150, 70, 115),
+        Kind::Shape => Color32::from_rgb(100, 80, 170),
+    }
+}
+
+fn timeline(ui: &mut egui::Ui, e: &mut Editor, audio: Option<&rodio::OutputStreamHandle>) {
+    ui.horizontal(|ui| {
+        if ui.button("|<").on_hover_text("Go to start").clicked() {
+            e.stop();
+            e.t = 0.0;
+        }
+        if ui.add_sized([70.0, 22.0], egui::Button::new(if e.playing.is_some() { "Pause" } else { "Play" })).clicked() {
+            if e.playing.is_some() { e.stop() } else { e.play(audio) }
+        }
+        ui.monospace(format!("{:.2} s", e.t));
+        ui.add(egui::Slider::new(&mut e.zoom, 10.0..=300.0).logarithmic(true).show_value(false).text("Zoom"));
+    });
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            let count = e.project.layers.len();
+            let height = ROW * (count as f32 + 1.0);
+            // names, top layer first
+            let (names, clicked) = ui.allocate_exact_size(vec2(150.0, height), Sense::click());
+            for (row, l) in e.project.layers.iter().rev().enumerate() {
+                let y = names.top() + ROW * (row as f32 + 1.0);
+                if Some(l.id) == e.selected {
+                    ui.painter().rect_filled(Rect::from_min_size(pos2(names.left(), y), vec2(150.0, ROW)), 4.0, Color32::from_rgb(40, 45, 62));
+                }
+                ui.painter().with_clip_rect(names).text(pos2(names.left() + 6.0, y + ROW / 2.0), Align2::LEFT_CENTER, &l.name, FontId::proportional(13.0), Color32::LIGHT_GRAY);
+                if clicked.clicked() && clicked.interact_pointer_pos().is_some_and(|p| p.y >= y && p.y < y + ROW) {
+                    e.selected = Some(l.id);
+                }
+            }
+            egui::ScrollArea::horizontal().show(ui, |ui| tracks(ui, e, height));
+        });
+    });
+}
+
+fn tracks(ui: &mut egui::Ui, e: &mut Editor, height: f32) {
+    let zoom = e.zoom;
+    let seconds = (e.project.duration() + 5.0).max(20.0);
+    let width = (seconds as f32 * zoom).max(ui.available_width());
+    let (area, response) = ui.allocate_exact_size(vec2(width, height), Sense::click_and_drag());
+    let painter = ui.painter_at(area);
+    let x_of = |t: f64| area.left() + t as f32 * zoom;
+    let step = if zoom < 25.0 { 10 } else if zoom < 60.0 { 5 } else { 1 };
+    for s in (0..seconds as u64).step_by(step) {
+        let x = x_of(s as f64);
+        painter.line_segment([pos2(x, area.top()), pos2(x, area.bottom())], Stroke::new(1.0, Color32::from_gray(45)));
+        painter.text(pos2(x + 3.0, area.top() + ROW / 2.0), Align2::LEFT_CENTER, format!("{s}s"), FontId::proportional(11.0), Color32::GRAY);
+    }
+    let clip_rect = |row: usize, l: &Layer| {
+        let y = area.top() + ROW * (row as f32 + 1.0);
+        Rect::from_min_max(pos2(x_of(l.start), y + 3.0), pos2(x_of(l.start + l.len), y + ROW - 3.0))
+    };
+    for (row, l) in e.project.layers.iter().rev().enumerate() {
+        let rect = clip_rect(row, l);
+        painter.rect_filled(rect, 5.0, layer_colour(l.kind));
+        if Some(l.id) == e.selected {
+            let corners = vec![rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+            painter.add(Shape::closed_line(corners, Stroke::new(1.5, Color32::WHITE)));
+        }
+        painter.with_clip_rect(rect.intersect(area)).text(rect.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, &l.name, FontId::proportional(12.0), Color32::WHITE);
+        for key in l.props.iter().flat_map(|p| p.keys.iter()) {
+            let c: Pos2 = pos2(x_of(l.start + key.t), rect.bottom() - 5.0);
+            painter.add(Shape::convex_polygon(vec![c + vec2(0.0, -4.0), c + vec2(4.0, 0.0), c + vec2(0.0, 4.0), c + vec2(-4.0, 0.0)], Color32::from_rgb(255, 200, 87), Stroke::NONE));
+        }
+    }
+    let head = x_of(e.t);
+    painter.line_segment([pos2(head, area.top()), pos2(head, area.bottom())], Stroke::new(2.0, Color32::WHITE));
+
+    let origin = ui.input(|i| i.pointer.press_origin());
+    if response.drag_started() || response.clicked() {
+        let at = origin.or_else(|| response.interact_pointer_pos());
+        e.drag = None;
+        if let Some(at) = at {
+            let hit = e.project.layers.iter().rev().enumerate().find(|(row, l)| clip_rect(*row, l).contains(at));
+            if let Some((row, l)) = hit {
+                e.selected = Some(l.id);
+                let resize = clip_rect(row, l).right() - at.x < 8.0;
+                if response.drag_started() {
+                    e.drag = Some(Drag { id: l.id, from_x: at.x, start: l.start, len: l.len, resize });
+                }
+            }
+        }
+    }
+    if let Some(p) = response.interact_pointer_pos() {
+        if let Some(d) = e.drag {
+            if let Some(l) = e.project.layers.iter_mut().find(|l| l.id == d.id) {
+                let moved = ((p.x - d.from_x) / zoom) as f64;
+                if d.resize {
+                    let longest = if matches!(l.kind, Kind::Video | Kind::Audio) { (l.source_len - l.trim).max(0.1) } else { 36000.0 };
+                    l.len = (d.len + moved).clamp(0.1, longest);
+                } else {
+                    l.start = (d.start + moved).max(0.0);
+                }
+            }
+        } else if response.clicked() || response.dragged() {
+            // clicking the ruler or empty space moves the playhead
+            let on_clip = response.clicked() && e.project.layers.iter().rev().enumerate().any(|(row, l)| clip_rect(row, l).contains(p));
+            if !on_clip {
+                e.stop();
+                e.t = ((p.x - area.left()) / zoom).max(0.0) as f64;
+            }
+        }
+    }
+    if response.drag_stopped() {
+        e.drag = None;
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        match self.editor.take() {
+            Some(mut editor) => {
+                if self.edit(ctx, &mut editor) {
+                    self.editor = Some(editor);
+                } else {
+                    self.reload(ctx);
+                }
+            }
+            None => self.home(ctx),
+        }
+        if let Some(message) = self.message.clone() {
+            egui::Window::new("Tweenline").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+                ui.label(message);
+                if ui.button("OK").clicked() {
+                    self.message = None;
+                }
+            });
+        }
     }
 
-    #[test]
-    fn dead_frame_messages_are_read() {
-        let log = "[blackdetect @ 1] black_start:2 black_end:3 black_duration:1\n\
-                   lavfi.freezedetect.freeze_start: 1\nlavfi.freezedetect.freeze_end: 2\n\
-                   lavfi.freezedetect.freeze_start: 5\n";
-        assert_eq!(parse_dead(log), "black 2 3\nfrozen 1 2\nfrozen 5 -1\n");
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(e) = &mut self.editor {
+            let _ = e.save(self.font.as_ref());
+        }
     }
+}
 
-    #[test]
-    fn audio_is_delayed_and_mixed() {
-        let c = Clip { id: 1, start: 2.0, trim: 0.0, len: 3.0, vol: 1.0, speed: 0.25, fade_in: 1.0, fade_out: 1.0 };
-        let args = ffmpeg_args(30, 5.0, &[("a".into(), c)], Path::new("o.mp4"), 23, 320).join(" ");
-        assert!(args.contains("-crf 23") && args.contains("-b:a 320k"));
-        assert!(args.contains("adelay=2000") && args.contains("amix=inputs=1"));
-        assert!(args.contains("atempo=0.5,atempo=0.5,") && args.contains("afade=t=out:st=2"));
+fn main() {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1366.0, 820.0]).with_min_inner_size([900.0, 600.0]),
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native("Tweenline", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+        rfd::MessageDialog::new().set_title("Tweenline could not start").set_description(e.to_string()).show();
     }
 }

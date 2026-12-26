@@ -1,4 +1,4 @@
-name: Build Windows exe
+name: Build native Windows app
 on:
   push:
   workflow_dispatch:
@@ -9,22 +9,32 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - run: cargo test --release
-      - run: cargo build --release
+      - run: choco install ffmpeg -y --no-progress
+      - name: Build and test
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! { cargo test --release --color never 2>&1 | tee build.log && cargo build --release --color never 2>&1 | tee -a build.log; }; then
+            msg=$(grep -E -A14 "^error|panicked|FAILED|^failures" build.log | head -c 20000)
+            msg=${msg//'%'/'%25'}
+            msg=${msg//$'\r'/}
+            msg=${msg//$'\n'/'%0A'}
+            echo "::error title=build::$msg"
+            exit 1
+          fi
+          cp target/release/tweenline.exe tweenline-native.exe
       - uses: actions/upload-artifact@v4
         with:
-          name: tweenline-windows
-          path: target/release/tweenline.exe
-          if-no-files-found: error
-      - name: Publish the exe on the Releases page
-        if: github.ref == 'refs/heads/tweenline'
+          name: tweenline-native
+          path: tweenline-native.exe
+      - name: Publish as a pre-release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          notes="Windows 10 or 11. Download tweenline.exe and double-click it. To export video, install FFmpeg: winget install Gyan.FFmpeg (then restart the PC). The app is not code-signed, so Windows may show a warning."
-          if gh release view v0.1.0 >/dev/null 2>&1; then
-            gh release upload v0.1.0 target/release/tweenline.exe --clobber
+          notes="Early native version, written fully in Rust (no browser). Fewer features than 0.1.0. Needs FFmpeg: winget install Gyan.FFmpeg"
+          if gh release view v0.2.0-native >/dev/null 2>&1; then
+            gh release upload v0.2.0-native tweenline-native.exe --clobber
           else
-            gh release create v0.1.0 target/release/tweenline.exe --target "$GITHUB_SHA" --title "Tweenline 0.1.0" --notes "$notes"
+            gh release create v0.2.0-native tweenline-native.exe --prerelease --target "$GITHUB_SHA" --title "Tweenline 0.2.0 native preview" --notes "$notes"
           fi
